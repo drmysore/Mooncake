@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <sys/epoll.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef USE_SHCA
@@ -26,9 +27,14 @@
 
 #include <atomic>
 #include <cassert>
+#include <cctype>
+#include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <cstdlib>
 #include <dlfcn.h>
@@ -46,6 +52,112 @@
 #define MIN(lhs, rhs) lhs = std::min(lhs, rhs)
 namespace mooncake {
 namespace tent {
+namespace {
+
+// struct procmap_query and PROCMAP_QUERY (Linux 6.11) from <linux/fs.h>,
+// spelled out so the build does not depend on the installed kernel headers.
+struct ProcmapQuery {
+    uint64_t size;
+    uint64_t query_flags;
+    uint64_t query_addr;
+    uint64_t vma_start;
+    uint64_t vma_end;
+    uint64_t vma_flags;
+    uint64_t vma_page_size;
+    uint64_t vma_offset;
+    uint64_t inode;
+    uint32_t dev_major;
+    uint32_t dev_minor;
+    uint32_t vma_name_size;
+    uint32_t build_id_size;
+    uint64_t vma_name_addr;
+    uint64_t build_id_addr;
+};
+static_assert(sizeof(ProcmapQuery) == 104, "must match struct procmap_query");
+constexpr unsigned long kProcmapQuery = _IOWR('f', 17, ProcmapQuery);
+
+std::optional<size_t> queryVmaPageSize(void* addr) {
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return std::nullopt;
+    ProcmapQuery query = {};
+    query.size = sizeof(query);
+    query.query_addr = reinterpret_cast<uintptr_t>(addr);
+    int rc = ioctl(fd, kProcmapQuery, &query);
+    const int err = errno;
+    close(fd);
+    if (rc == 0) return static_cast<size_t>(query.vma_page_size);
+    if (err == ENOENT) return 0;
+    return std::nullopt;
+}
+
+// Skip /proc/self/smaps when /proc/self/maps shows addr is unmapped or a
+// private anonymous VMA (00:00 0); HugeTLB anonymous VMAs are backed by the
+// kernel hugetlbfs pseudo-filesystem and carry a non-zero device/inode.
+bool mayHaveNonBasePageSize(void* addr) {
+    std::ifstream maps("/proc/self/maps");
+    if (!maps.is_open()) return true;
+
+    const uintptr_t target = reinterpret_cast<uintptr_t>(addr);
+    std::string line;
+    while (std::getline(maps, line)) {
+        unsigned long start = 0, end = 0, offset = 0, inode = 0;
+        unsigned int dev_major = 0, dev_minor = 0;
+        char perms[8] = {};
+        if (std::sscanf(line.c_str(), "%lx-%lx %7s %lx %x:%x %lu", &start, &end,
+                        perms, &offset, &dev_major, &dev_minor, &inode) != 7) {
+            return true;
+        }
+        if (target < start) return false;
+        if (target < end) {
+            const bool is_private_anon = perms[3] == 'p' && offset == 0 &&
+                                         dev_major == 0 && dev_minor == 0 &&
+                                         inode == 0;
+            return !is_private_anon;
+        }
+    }
+    return !maps.eof() || maps.bad();
+}
+
+size_t detectHostPageSize(void* addr) {
+    const long page = sysconf(_SC_PAGESIZE);
+    const size_t fallback = page > 0 ? static_cast<size_t>(page) : 4096;
+    if (!addr) return fallback;
+
+    if (auto queried = queryVmaPageSize(addr)) {
+        return *queried > 0 ? *queried : fallback;
+    }
+
+    if (!mayHaveNonBasePageSize(addr)) return fallback;
+
+    std::ifstream smaps("/proc/self/smaps");
+    if (!smaps.is_open()) return fallback;
+
+    const uintptr_t target = reinterpret_cast<uintptr_t>(addr);
+    std::string line;
+    bool in_range = false;
+
+    while (std::getline(smaps, line)) {
+        unsigned long start = 0, end = 0;
+        char dash = 0;
+        if (!line.empty() &&
+            std::isxdigit(static_cast<unsigned char>(line[0])) &&
+            std::sscanf(line.c_str(), "%lx%c%lx", &start, &dash, &end) == 3 &&
+            dash == '-') {
+            if (target < start) break;
+            in_range = target >= start && target < end;
+        } else if (in_range && line.compare(0, 15, "KernelPageSize:") == 0) {
+            unsigned long kb = 0;
+            if (std::sscanf(line.c_str(), "KernelPageSize: %lu kB", &kb) == 1 &&
+                kb > 0) {
+                return kb * 1024;
+            }
+        }
+    }
+    return fallback;
+}
+
+}  // namespace
+
 struct IbvContextDeleter {
     const IbvSymbols* verbs = nullptr;
 
@@ -473,6 +585,7 @@ int RdmaContext::disable() {
 
 void RdmaContext::cleanupResources() {
     {
+        std::lock_guard<std::mutex> hugetlb_lock(hugetlb_mutex_);
         std::lock_guard<std::mutex> lock(mr_set_mutex_);
         for (auto& entry : mr_set_) {
             int ret = verbs_.ibv_dereg_mr(entry);
@@ -480,6 +593,9 @@ void RdmaContext::cleanupResources() {
         }
         mr_set_.clear();
         dmabuf_mr_set_.clear();
+        hugetlb_regions_.clear();
+        hugetlb_mr_ranges_.clear();
+        hugetlb_mr_count_.store(0, std::memory_order_release);
     }
     for (auto& entry : cq_list_) {
         delete entry;
@@ -670,18 +786,141 @@ RdmaContext::MemReg RdmaContext::registerMemReg(
     const auto memory_type = Platform::getLoader().getMemoryType(addr);
     if (memory_type == MTYPE_MLU || memory_type == MTYPE_CUDA) return nullptr;
 
-    // Standard CPU memory registration
+    // Standard CPU memory registration.
+    // HugeTLB host memory: ibv_fork_init() makes ibv_reg_mr() run
+    // MADV_DONTFORK over the registered range, and the kernel refuses with
+    // EINVAL to split a hugetlb VMA at a boundary inside a huge page. Try the
+    // caller's exact range first (preserving disjoint sub-views when
+    // RDMAV_HUGEPAGES_SAFE=1 or kernel copy-on-fork is active), and only on a
+    // clean EINVAL widen to the enclosing huge pages and retry. Track every
+    // live HugeTLB MR range to reject overlapping registrations cleanly.
+    const long sys_page = sysconf(_SC_PAGESIZE);
+    const size_t base_page_size =
+        sys_page > 0 ? static_cast<size_t>(sys_page) : 4096;
+    const size_t page_size = page_size_detector_ ? page_size_detector_(addr)
+                                                 : detectHostPageSize(addr);
+    const bool hugetlb_backed = length > 0 && page_size > base_page_size;
+
+    if (!hugetlb_backed) {
+        errno = 0;
+        ibv_mr* entry =
+            verbs_.ibv_reg_mr_default(native_pd_, addr, length, access);
+        if (!entry) {
+            const void* end = static_cast<const char*>(addr) + length;
+            PLOG(ERROR) << "Failed to register memory from " << addr << " to "
+                        << end << " in RDMA device " << device_name_;
+            return nullptr;
+        }
+        mr_set_mutex_.lock();
+        mr_set_.insert(entry);
+        mr_set_mutex_.unlock();
+        return entry;
+    }
+
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(addr);
+    if (length > std::numeric_limits<uintptr_t>::max() - begin) {
+        errno = EINVAL;
+        LOG(ERROR) << "Address range overflow registering memory at " << addr
+                   << " (" << length << " bytes) in RDMA device "
+                   << device_name_;
+        return nullptr;
+    }
+    const uintptr_t end_addr = begin + length;
+    const bool needs_widening =
+        (begin % page_size != 0) || (end_addr % page_size != 0);
+
+    std::lock_guard<std::mutex> hugetlb_lock(hugetlb_mutex_);
+    auto record_hugetlb_mr = [&](ibv_mr* entry, uintptr_t mr_begin,
+                                 size_t mr_len) -> MemReg {
+        hugetlb_regions_[mr_begin] = mr_len;
+        hugetlb_mr_ranges_[entry] = {mr_begin, mr_len};
+        hugetlb_mr_count_.fetch_add(1, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(mr_set_mutex_);
+        mr_set_.insert(entry);
+        return entry;
+    };
+
+    if (overlapsHugetlbLocked(begin, length)) {
+        LOG(ERROR) << "HugeTLB registration at " << addr << " (" << length
+                   << " bytes) overlaps an existing live HugeTLB registration "
+                      "in RDMA device "
+                   << device_name_;
+        errno = EEXIST;
+        return nullptr;
+    }
+
+    errno = 0;
     ibv_mr* entry = verbs_.ibv_reg_mr_default(native_pd_, addr, length, access);
-    if (!entry) {
+    if (entry) {
+        return record_hugetlb_mr(entry, begin, length);
+    }
+
+    const int first_errno = errno;
+    if (first_errno != EINVAL || !needs_widening) {
+        errno = first_errno;
         const void* end = static_cast<const char*>(addr) + length;
         PLOG(ERROR) << "Failed to register memory from " << addr << " to "
                     << end << " in RDMA device " << device_name_;
         return nullptr;
     }
-    mr_set_mutex_.lock();
-    mr_set_.insert(entry);
-    mr_set_mutex_.unlock();
-    return entry;
+
+    const uintptr_t wide_begin = begin - (begin % page_size);
+    const uintptr_t rem = end_addr % page_size;
+    if (rem != 0 &&
+        page_size - rem > std::numeric_limits<uintptr_t>::max() - end_addr) {
+        errno = first_errno;
+        const void* end = static_cast<const char*>(addr) + length;
+        PLOG(ERROR) << "Failed to widen HugeTLB memory from " << addr << " to "
+                    << end << " in RDMA device " << device_name_;
+        return nullptr;
+    }
+    const uintptr_t wide_end =
+        rem == 0 ? end_addr : end_addr + (page_size - rem);
+    const size_t wide_length = static_cast<size_t>(wide_end - wide_begin);
+
+    if (overlapsHugetlbLocked(wide_begin, wide_length)) {
+        LOG(ERROR) << "Widened HugeTLB registration ["
+                   << reinterpret_cast<void*>(wide_begin) << ", " << wide_length
+                   << " bytes) for " << addr << " (" << length
+                   << " bytes) overlaps an existing live HugeTLB registration "
+                      "in RDMA device "
+                   << device_name_;
+        errno = EEXIST;
+        return nullptr;
+    }
+
+    void* wide_addr = reinterpret_cast<void*>(wide_begin);
+    errno = 0;
+    entry =
+        verbs_.ibv_reg_mr_default(native_pd_, wide_addr, wide_length, access);
+    if (!entry) {
+        const int wide_errno = errno;
+        const void* wide_end_ptr =
+            static_cast<const char*>(wide_addr) + wide_length;
+        errno = wide_errno ? wide_errno : first_errno;
+        PLOG(ERROR) << "Failed to register widened HugeTLB memory from "
+                    << wide_addr << " to " << wide_end_ptr << " (requested "
+                    << addr << ", " << length << " bytes) in RDMA device "
+                    << device_name_;
+        return nullptr;
+    }
+    return record_hugetlb_mr(entry, wide_begin, wide_length);
+}
+
+bool RdmaContext::overlapsHugetlbLocked(uintptr_t begin, size_t length) const {
+    if (length == 0) return false;
+    const uintptr_t end = begin + length;
+    auto next = hugetlb_regions_.upper_bound(begin);
+    if (next != hugetlb_regions_.end() && next->first < end) {
+        return true;
+    }
+    if (next != hugetlb_regions_.begin()) {
+        auto prev = std::prev(next);
+        if (prev->first + prev->second > begin) {
+            return true;
+        }
+    }
+    return false;
 }
 
 int RdmaContext::warmupMrRegistration(void* addr, size_t length) {
@@ -723,11 +962,35 @@ int RdmaContext::unregisterMemReg(MemReg id) {
     const bool is_dmabuf = dmabuf_mr_set_.erase(entry) != 0;
     mr_set_mutex_.unlock();
 
+    // Detach the pointer key before ibv_dereg_mr so a freed ibv_mr* reused by
+    // another thread cannot collide, while keeping hugetlb_regions_ claimed
+    // until ibv_dereg_mr succeeds.
+    bool is_hugetlb = false;
+    std::pair<uintptr_t, size_t> hugetlb_range{0, 0};
+    if (hugetlb_mr_count_.load(std::memory_order_acquire) > 0) {
+        std::lock_guard<std::mutex> lock(hugetlb_mutex_);
+        auto it = hugetlb_mr_ranges_.find(entry);
+        if (it != hugetlb_mr_ranges_.end()) {
+            hugetlb_range = it->second;
+            hugetlb_mr_ranges_.erase(it);
+            is_hugetlb = true;
+        }
+    }
+
     if (verbs_.ibv_dereg_mr(entry)) {
+        if (is_hugetlb) {
+            std::lock_guard<std::mutex> lock(hugetlb_mutex_);
+            hugetlb_mr_ranges_[entry] = hugetlb_range;
+        }
         const void* end = static_cast<const char*>(region_addr) + region_length;
         LOG(ERROR) << "Failed to unregister memory from " << region_addr
                    << " to " << end << " in RDMA device " << device_name_;
         return -1;
+    }
+    if (is_hugetlb) {
+        std::lock_guard<std::mutex> lock(hugetlb_mutex_);
+        hugetlb_regions_.erase(hugetlb_range.first);
+        hugetlb_mr_count_.fetch_sub(1, std::memory_order_release);
     }
     // dma-buf MRs pin no host pages: rdma-core stores the dma-buf offset in
     // `addr`, not a host VMA, so there is no fork state to restore.

@@ -24,11 +24,13 @@
 #include <cstdint>
 #include <functional>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 
 #include "cq.h"
 #include "params.h"
@@ -125,6 +127,13 @@ class RdmaContext {
         std::function<Status(void *, size_t, DmabufExport &)>;
     void setDmabufExporter(DmabufExporter exporter) {
         dmabuf_exporter_ = std::move(exporter);
+    }
+
+    // Hook used by tests to replace kernel VMA page-size detection when
+    // exercising HugeTLB sub-view widening without reserved huge pages.
+    using PageSizeDetector = std::function<size_t(void *)>;
+    void setPageSizeDetector(PageSizeDetector detector) {
+        page_size_detector_ = std::move(detector);
     }
 
     // Warm up RDMA MR registration by temporarily registering/deregistering.
@@ -262,6 +271,10 @@ class RdmaContext {
     // enable() and can safely be retried.
     void cleanupResources();
 
+    // True when [begin, begin + length) overlaps any live HugeTLB-backed MR
+    // tracked in hugetlb_regions_. Caller must hold hugetlb_mutex_.
+    bool overlapsHugetlbLocked(uintptr_t begin, size_t length) const;
+
    private:
     // initialized during ctor, will never be changed during the context's
     // lifecycle
@@ -307,6 +320,18 @@ class RdmaContext {
     // mr_set_mutex_.
     std::unordered_set<ibv_mr *> dmabuf_mr_set_;
     DmabufExporter dmabuf_exporter_;
+    PageSizeDetector page_size_detector_;
+
+    // Live HugeTLB-backed MR ranges on this context. Every live HugeTLB MR
+    // (both aligned/narrow and EINVAL-widened) is tracked here so overlapping
+    // registrations on the same huge page are refused cleanly instead of
+    // aliasing MADV_DONTFORK/MADV_DOFORK state. Lock order: hugetlb_mutex_
+    // before mr_set_mutex_.
+    std::mutex hugetlb_mutex_;
+    std::map<uintptr_t, size_t> hugetlb_regions_;
+    std::unordered_map<ibv_mr *, std::pair<uintptr_t, size_t>>
+        hugetlb_mr_ranges_;
+    std::atomic<size_t> hugetlb_mr_count_{0};
 
     std::shared_ptr<EndpointStore> endpoint_store_;
     std::vector<RdmaCQ *> cq_list_;

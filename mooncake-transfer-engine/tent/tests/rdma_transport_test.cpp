@@ -30,6 +30,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -3207,6 +3208,229 @@ TEST(RdmaContextDmabufSymbolTest, LoaderExposesOptionalDmabufVerb) {
 }
 
 }  // namespace dmabuf_registration
+
+namespace hugetlb_registration {
+
+struct FakeHugetlbVerbs {
+    static constexpr int kSlots = 8;
+    ibv_pd pd{};
+    ibv_mr mrs[kSlots]{};
+    int next_slot = 0;
+    int reg_calls = 0;
+    int dereg_calls = 0;
+    size_t enforce_alignment = 0;
+    int forced_reg_errno = 0;
+    bool fail_dereg = false;
+    void* last_reg_addr = nullptr;
+    size_t last_reg_length = 0;
+};
+FakeHugetlbVerbs fake_hugetlb;
+
+ibv_mr* fakeHugetlbRegMr(ibv_pd*, void* addr, size_t length, int) {
+    ++fake_hugetlb.reg_calls;
+    fake_hugetlb.last_reg_addr = addr;
+    fake_hugetlb.last_reg_length = length;
+    if (fake_hugetlb.forced_reg_errno != 0) {
+        errno = fake_hugetlb.forced_reg_errno;
+        return nullptr;
+    }
+    const size_t align = fake_hugetlb.enforce_alignment;
+    if (align != 0 && ((reinterpret_cast<uintptr_t>(addr) % align) != 0 ||
+                       (length % align) != 0)) {
+        errno = EINVAL;
+        return nullptr;
+    }
+    if (fake_hugetlb.next_slot >= FakeHugetlbVerbs::kSlots) {
+        errno = ENOMEM;
+        return nullptr;
+    }
+    auto* mr = &fake_hugetlb.mrs[fake_hugetlb.next_slot++];
+    mr->addr = addr;
+    mr->length = length;
+    mr->lkey = 0x400 + fake_hugetlb.next_slot;
+    mr->rkey = 0x4000 + fake_hugetlb.next_slot;
+    return mr;
+}
+
+int fakeHugetlbDeregMr(ibv_mr*) {
+    ++fake_hugetlb.dereg_calls;
+    if (fake_hugetlb.fail_dereg) return EIO;
+    return 0;
+}
+
+class RdmaContextHugetlbTest : public ::testing::Test {
+   protected:
+    static constexpr size_t kHugePage = 2 * 1024 * 1024;
+
+    void SetUp() override {
+        fake_hugetlb = FakeHugetlbVerbs{};
+        raw_ = static_cast<char*>(std::aligned_alloc(kHugePage, 2 * kHugePage));
+        ASSERT_NE(raw_, nullptr);
+
+        context_ = std::make_unique<RdmaContext>(transport_);
+        auto& verbs = RdmaContextTestPeer::verbs(*context_);
+        verbs.ibv_reg_mr_default = fakeHugetlbRegMr;
+        verbs.ibv_dereg_mr = fakeHugetlbDeregMr;
+        verbs.ibv_reg_dmabuf_mr = nullptr;
+        params_ = std::make_shared<RdmaParams>();
+        RdmaContextTestPeer::bindDevice(*context_, &fake_port.native, params_);
+        RdmaContextTestPeer::bindResources(*context_, &fake_hugetlb.pd, {},
+                                           nullptr);
+        RdmaContextTestPeer::seedAddress(*context_, "mc-fake-rnic", /*lid=*/1,
+                                         /*gid_index=*/0, ibv_gid{},
+                                         RdmaContext::DEVICE_ENABLED);
+        context_->setPageSizeDetector([](void*) { return kHugePage; });
+    }
+
+    void TearDown() override {
+        RdmaContextTestPeer::unbindResources(*context_);
+        RdmaContextTestPeer::unbindDevice(*context_);
+        std::free(raw_);
+    }
+
+    RdmaTransport transport_;
+    std::unique_ptr<RdmaContext> context_;
+    std::shared_ptr<RdmaParams> params_;
+    char* raw_ = nullptr;
+};
+
+TEST_F(RdmaContextHugetlbTest, SubviewWidensOnEinval) {
+    fake_hugetlb.enforce_alignment = kHugePage;
+
+    auto mr =
+        context_->registerMemReg(raw_ + 4096, 8192, IBV_ACCESS_LOCAL_WRITE);
+    ASSERT_NE(mr, nullptr);
+    EXPECT_EQ(fake_hugetlb.reg_calls, 2);
+    EXPECT_EQ(fake_hugetlb.last_reg_addr, raw_);
+    EXPECT_EQ(fake_hugetlb.last_reg_length, kHugePage);
+    EXPECT_EQ(static_cast<ibv_mr*>(mr)->addr, raw_);
+    EXPECT_EQ(static_cast<ibv_mr*>(mr)->length, kHugePage);
+    EXPECT_EQ(context_->unregisterMemReg(mr), 0);
+    EXPECT_EQ(fake_hugetlb.dereg_calls, 1);
+}
+
+TEST_F(RdmaContextHugetlbTest, SubviewSpanningMultipleHugePagesWidensBothEnds) {
+    fake_hugetlb.enforce_alignment = kHugePage;
+
+    auto mr = context_->registerMemReg(raw_ + 4096, kHugePage,
+                                       IBV_ACCESS_LOCAL_WRITE);
+    ASSERT_NE(mr, nullptr);
+    EXPECT_EQ(fake_hugetlb.reg_calls, 2);
+    EXPECT_EQ(fake_hugetlb.last_reg_addr, raw_);
+    EXPECT_EQ(fake_hugetlb.last_reg_length, 2 * kHugePage);
+    EXPECT_EQ(context_->unregisterMemReg(mr), 0);
+}
+
+TEST_F(RdmaContextHugetlbTest, NonEinvalFailureDoesNotWiden) {
+    fake_hugetlb.forced_reg_errno = ENOMEM;
+
+    EXPECT_EQ(
+        context_->registerMemReg(raw_ + 4096, 8192, IBV_ACCESS_LOCAL_WRITE),
+        nullptr);
+    EXPECT_EQ(fake_hugetlb.reg_calls, 1);
+    EXPECT_EQ(fake_hugetlb.last_reg_addr, raw_ + 4096);
+    EXPECT_EQ(fake_hugetlb.last_reg_length, 8192u);
+}
+
+TEST_F(RdmaContextHugetlbTest, OrdinaryPageEinvalDoesNotWiden) {
+    const size_t base_page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    context_->setPageSizeDetector([base_page](void*) { return base_page; });
+    fake_hugetlb.forced_reg_errno = EINVAL;
+
+    EXPECT_EQ(
+        context_->registerMemReg(raw_ + 4096, 8192, IBV_ACCESS_LOCAL_WRITE),
+        nullptr);
+    EXPECT_EQ(fake_hugetlb.reg_calls, 1);
+}
+
+TEST_F(RdmaContextHugetlbTest, NarrowSuccessAllowsDisjointViewsOnSamePage) {
+    // Models RDMAV_HUGEPAGES_SAFE=1 / copy-on-fork where narrow ibv_reg_mr
+    // accepts sub-views directly without EINVAL.
+    fake_hugetlb.enforce_alignment = 0;
+
+    auto mr1 =
+        context_->registerMemReg(raw_ + 4096, 8192, IBV_ACCESS_LOCAL_WRITE);
+    auto mr2 =
+        context_->registerMemReg(raw_ + 65536, 8192, IBV_ACCESS_LOCAL_WRITE);
+    ASSERT_NE(mr1, nullptr);
+    ASSERT_NE(mr2, nullptr);
+    EXPECT_EQ(fake_hugetlb.reg_calls, 2);
+    EXPECT_EQ(static_cast<ibv_mr*>(mr1)->addr, raw_ + 4096);
+    EXPECT_EQ(static_cast<ibv_mr*>(mr2)->addr, raw_ + 65536);
+
+    EXPECT_EQ(context_->unregisterMemReg(mr1), 0);
+    EXPECT_EQ(context_->unregisterMemReg(mr2), 0);
+}
+
+TEST_F(RdmaContextHugetlbTest,
+       RejectsOverlappingLiveRegistrationsInBothOrdersAndAllowsAdjacentPage) {
+    fake_hugetlb.enforce_alignment = kHugePage;
+
+    // Order 1: widened sub-view first, then second sub-view & aligned whole
+    // page on the same huge page must both be rejected; adjacent huge page
+    // succeeds.
+    auto sub =
+        context_->registerMemReg(raw_ + 4096, 8192, IBV_ACCESS_LOCAL_WRITE);
+    ASSERT_NE(sub, nullptr);
+    const int calls_after_sub = fake_hugetlb.reg_calls;
+
+    EXPECT_EQ(
+        context_->registerMemReg(raw_ + 65536, 8192, IBV_ACCESS_LOCAL_WRITE),
+        nullptr);
+    EXPECT_EQ(context_->registerMemReg(raw_, kHugePage, IBV_ACCESS_LOCAL_WRITE),
+              nullptr);
+    EXPECT_EQ(fake_hugetlb.reg_calls, calls_after_sub);
+
+    auto adjacent = context_->registerMemReg(raw_ + kHugePage + 4096, 8192,
+                                             IBV_ACCESS_LOCAL_WRITE);
+    ASSERT_NE(adjacent, nullptr);
+    EXPECT_EQ(static_cast<ibv_mr*>(adjacent)->addr, raw_ + kHugePage);
+    EXPECT_EQ(static_cast<ibv_mr*>(adjacent)->length, kHugePage);
+
+    EXPECT_EQ(context_->unregisterMemReg(sub), 0);
+    EXPECT_EQ(context_->unregisterMemReg(adjacent), 0);
+
+    // Order 2: aligned whole huge page first, then sub-view on the same huge
+    // page must be rejected until the aligned MR is unregistered.
+    auto aligned =
+        context_->registerMemReg(raw_, kHugePage, IBV_ACCESS_LOCAL_WRITE);
+    ASSERT_NE(aligned, nullptr);
+    EXPECT_EQ(
+        context_->registerMemReg(raw_ + 4096, 8192, IBV_ACCESS_LOCAL_WRITE),
+        nullptr);
+    EXPECT_EQ(context_->unregisterMemReg(aligned), 0);
+
+    auto retried =
+        context_->registerMemReg(raw_ + 4096, 8192, IBV_ACCESS_LOCAL_WRITE);
+    ASSERT_NE(retried, nullptr);
+    EXPECT_EQ(context_->unregisterMemReg(retried), 0);
+}
+
+TEST_F(RdmaContextHugetlbTest, FailedDeregRetainsOverlapClaimUntilRetry) {
+    fake_hugetlb.enforce_alignment = kHugePage;
+
+    auto mr =
+        context_->registerMemReg(raw_ + 4096, 8192, IBV_ACCESS_LOCAL_WRITE);
+    ASSERT_NE(mr, nullptr);
+
+    fake_hugetlb.fail_dereg = true;
+    EXPECT_EQ(context_->unregisterMemReg(mr), -1);
+    // Surviving MR still covers the huge page, so an overlapping registration
+    // must still be refused.
+    EXPECT_EQ(
+        context_->registerMemReg(raw_ + 65536, 8192, IBV_ACCESS_LOCAL_WRITE),
+        nullptr);
+
+    fake_hugetlb.fail_dereg = false;
+    EXPECT_EQ(context_->unregisterMemReg(mr), 0);
+
+    auto mr2 =
+        context_->registerMemReg(raw_ + 65536, 8192, IBV_ACCESS_LOCAL_WRITE);
+    ASSERT_NE(mr2, nullptr);
+    EXPECT_EQ(context_->unregisterMemReg(mr2), 0);
+}
+
+}  // namespace hugetlb_registration
 
 // The whole runtime chain: an async event reaches Workers::applyContextEvent,
 // the context re-reads its (fake) port, and the selector is re-seeded only
@@ -6594,7 +6818,7 @@ struct FakeMrVerbs {
     ibv_pd pd[kNics]{};
     // One MR object per (NIC, buffer slot): the fake has to hand out
     // distinct pointers so unregisterMemReg() can account for each.
-    static constexpr int kSlots = 4;
+    static constexpr int kSlots = 8;
     ibv_mr mr[kNics][kSlots]{};
     std::atomic<int> next_slot[kNics]{};
     std::atomic<int> reg_calls[kNics]{};
@@ -6604,6 +6828,7 @@ struct FakeMrVerbs {
     // (nullptr) or one specific buffer.
     std::atomic<int> fail_nic{-1};
     void* fail_addr = nullptr;
+    size_t enforce_alignment = 0;
 
     int nicOf(ibv_pd* p) const { return p == &pd[0] ? 0 : 1; }
     int nicOf(ibv_mr* m) const {
@@ -6619,6 +6844,12 @@ ibv_mr* fakeRegMr(ibv_pd* pd, void* addr, size_t length, int) {
     if (fake_mr.fail_nic.load() == nic &&
         (fake_mr.fail_addr == nullptr || fake_mr.fail_addr == addr)) {
         errno = ENOMEM;
+        return nullptr;
+    }
+    if (fake_mr.enforce_alignment != 0 &&
+        ((reinterpret_cast<uintptr_t>(addr) % fake_mr.enforce_alignment) != 0 ||
+         (length % fake_mr.enforce_alignment) != 0)) {
+        errno = EINVAL;
         return nullptr;
     }
     int slot = fake_mr.next_slot[nic]++;
@@ -6906,6 +7137,80 @@ TEST_F(RdmaBufferRegistrationTest,
     EXPECT_EQ(fake_mr.dereg_calls[1].load(), 0);
     EXPECT_TRUE(desc.lkey.empty());
     EXPECT_TRUE(desc.rkey.empty());
+}
+
+TEST_F(RdmaBufferRegistrationTest,
+       HugeTlbSubviewWidensAcrossNicsAndPreservesLogicalRange) {
+    constexpr size_t kHugePage = 2 * 1024 * 1024;
+    auto* raw = static_cast<char*>(std::aligned_alloc(kHugePage, kHugePage));
+    ASSERT_NE(raw, nullptr);
+    std::unique_ptr<char, decltype(&std::free)> raw_guard(raw, &std::free);
+
+    fake_mr.enforce_alignment = kHugePage;
+    for (auto& context : contexts_) {
+        context->setPageSizeDetector([](void*) { return kHugePage; });
+    }
+
+    auto desc1 = describe(raw + 4096, 8192);
+    ASSERT_TRUE(manager_.addBuffer(desc1, options_).ok());
+    // Published descriptor keeps the caller's logical range, not the widened
+    // hugepage bounds.
+    EXPECT_EQ(desc1.addr, reinterpret_cast<uint64_t>(raw + 4096));
+    EXPECT_EQ(desc1.length, 8192u);
+    ASSERT_EQ(desc1.lkey.size(), 2u);
+    ASSERT_EQ(desc1.rkey.size(), 2u);
+    EXPECT_NE(desc1.rkey[0], 0u);
+    EXPECT_NE(desc1.rkey[1], 0u);
+    // Each NIC tried narrow (EINVAL) then widened to [raw, kHugePage).
+    EXPECT_EQ(fake_mr.reg_calls[0].load(), 2);
+    EXPECT_EQ(fake_mr.reg_calls[1].load(), 2);
+    EXPECT_EQ(fake_mr.mr[0][0].addr, raw);
+    EXPECT_EQ(fake_mr.mr[0][0].length, kHugePage);
+    EXPECT_EQ(fake_mr.mr[1][0].addr, raw);
+    EXPECT_EQ(fake_mr.mr[1][0].length, kHugePage);
+
+    // A second sub-view on the same huge page is rejected cleanly.
+    auto desc2 = describe(raw + 65536, 8192);
+    EXPECT_FALSE(manager_.addBuffer(desc2, options_).ok());
+    EXPECT_TRUE(desc2.lkey.empty());
+    EXPECT_TRUE(desc2.rkey.empty());
+
+    // After removing the first sub-view, the second registers cleanly.
+    ASSERT_TRUE(manager_.removeBuffer(desc1).ok());
+    EXPECT_EQ(fake_mr.dereg_calls[0].load(), 1);
+    EXPECT_EQ(fake_mr.dereg_calls[1].load(), 1);
+    ASSERT_TRUE(manager_.addBuffer(desc2, options_).ok());
+    EXPECT_EQ(desc2.addr, reinterpret_cast<uint64_t>(raw + 65536));
+    EXPECT_EQ(desc2.length, 8192u);
+    ASSERT_TRUE(manager_.removeBuffer(desc2).ok());
+}
+
+TEST_F(RdmaBufferRegistrationTest,
+       HugeTlbBatchWithSamePageSubviewsRollsBackCleanly) {
+    constexpr size_t kHugePage = 2 * 1024 * 1024;
+    auto* raw = static_cast<char*>(std::aligned_alloc(kHugePage, kHugePage));
+    ASSERT_NE(raw, nullptr);
+    std::unique_ptr<char, decltype(&std::free)> raw_guard(raw, &std::free);
+
+    fake_mr.enforce_alignment = kHugePage;
+    for (auto& context : contexts_) {
+        context->setPageSizeDetector([](void*) { return kHugePage; });
+    }
+
+    std::vector<BufferDesc> descs{describe(raw + 4096, 8192),
+                                  describe(raw + 65536, 8192)};
+    EXPECT_FALSE(manager_.addBuffer(descs, options_).ok());
+    EXPECT_EQ(RdmaContextTestPeer::mrCount(*contexts_[0]), 0u);
+    EXPECT_EQ(RdmaContextTestPeer::mrCount(*contexts_[1]), 0u);
+    for (const auto& d : descs) {
+        EXPECT_TRUE(d.lkey.empty());
+        EXPECT_TRUE(d.rkey.empty());
+    }
+
+    // All claims were released by rollback, so a single sub-view now succeeds.
+    auto single = describe(raw + 4096, 8192);
+    ASSERT_TRUE(manager_.addBuffer(single, options_).ok());
+    ASSERT_TRUE(manager_.removeBuffer(single).ok());
 }
 
 // The key vectors are NicID-indexed and the topology may name a NIC that has
